@@ -4,7 +4,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -51,6 +50,14 @@ public final class MapNpcCatalog {
     private List<CustomNpcRule> customNpcs = new ArrayList<>();
     private String cachedCustomBoxRaw = "";
     private List<CustomBoxRule> customBoxes = new ArrayList<>();
+
+    private int cachedNpcMapId = Integer.MIN_VALUE;
+    private int cachedNpcConfigSize = -1;
+    private List<NpcIndexEntry> cachedConfiguredNpcs = Collections.emptyList();
+
+    private int cachedBoxMapId = Integer.MIN_VALUE;
+    private int cachedBoxConfigSize = -1;
+    private List<BoxIndexEntry> cachedConfiguredBoxes = Collections.emptyList();
 
     public MapNpcCatalog(
             final ConfigAPI configApi,
@@ -169,7 +176,9 @@ public final class MapNpcCatalog {
             final boolean allowBlMaps
     ) {
         if (mapShortName == null || mapShortName.isEmpty()) {
-            return Optional.empty();
+            return safePveOnly
+                    ? Optional.of("No map context in safe PvE mode")
+                    : Optional.empty();
         }
         String norm = this.normalizeMapShortName(mapShortName);
         int myFaction = this.factionNumber(heroFaction);
@@ -242,32 +251,22 @@ public final class MapNpcCatalog {
             final EntityInfo.Faction faction,
             final SmartQuestConfig.SafetyConfig safety
     ) {
-        Map<String, NpcInfo> candidates = this.collectNpcCandidates();
+        this.refreshConfiguredNpcIndex();
+        Set<String> liveNpcs = this.source.getCurrentMapNpcNames();
         NpcCandidate best = null;
 
-        for (Map.Entry<String, NpcInfo> entry : candidates.entrySet()) {
-            String npcName = entry.getKey();
-            NpcInfo info = entry.getValue();
-            if (npcName == null || npcName.trim().isEmpty()) {
+        for (NpcIndexEntry entry : this.cachedConfiguredNpcs) {
+            best = this.evaluateNpcCandidate(entry, rawDesc, cleanDesc, lowerDesc, fuzzyDesc,
+                    faction, safety, liveNpcs, best);
+        }
+        for (String liveName : liveNpcs) {
+            if (liveName == null || liveName.trim().isEmpty() || this.isInConfiguredIndex(liveName)) {
                 continue;
             }
-            String cleanNpc = cleanText(npcName);
-            String fuzzyNpc = info != null && info.getFuzzyName() != null
-                    ? info.getFuzzyName()
-                    : StringUtils.fuzzyNpcName(npcName);
-            if (fuzzyNpc.length() < MIN_MATCH_LEN) {
-                continue;
-            }
-            boolean caseSensitive = npcName.contains("StreuneR");
-            String lowerNpc = cleanNpc.toLowerCase(Locale.ROOT);
-            if (!matchesName(cleanNpc, lowerNpc, fuzzyNpc, caseSensitive, cleanDesc, lowerDesc, fuzzyDesc)) {
-                continue;
-            }
-            boolean exactCaseHit = rawDesc.contains(cleanNpc) || cleanDesc.contains(cleanNpc);
-            String safeMap = this.selectBestSafeMap(npcName, info, faction, safety);
-            NpcCandidate candidate = new NpcCandidate(npcName, info, safeMap, fuzzyNpc.length(), exactCaseHit);
-            if (best == null || candidate.isBetterThan(best)) {
-                best = candidate;
+            NpcIndexEntry liveEntry = buildNpcIndexEntry(liveName, null);
+            if (liveEntry != null) {
+                best = this.evaluateNpcCandidate(liveEntry, rawDesc, cleanDesc, lowerDesc, fuzzyDesc,
+                        faction, safety, liveNpcs, best);
             }
         }
         if (best == null) {
@@ -278,32 +277,91 @@ public final class MapNpcCatalog {
         return Optional.of(new NpcMatch(best.npcName, best.recommendedMap, disabled));
     }
 
-    private Map<String, NpcInfo> collectNpcCandidates() {
-        Map<String, NpcInfo> result = new LinkedHashMap<>();
-        Map<String, NpcInfo> configured = this.source.getNpcInfos();
-        if (configured != null) {
-            result.putAll(configured);
+    private NpcCandidate evaluateNpcCandidate(
+            final NpcIndexEntry entry,
+            final String rawDesc,
+            final String cleanDesc,
+            final String lowerDesc,
+            final String fuzzyDesc,
+            final EntityInfo.Faction faction,
+            final SmartQuestConfig.SafetyConfig safety,
+            final Set<String> liveNpcs,
+            final NpcCandidate currentBest
+    ) {
+        if (!matchesName(entry.cleanNpc, entry.lowerNpc, entry.fuzzyNpc, entry.caseSensitive,
+                cleanDesc, lowerDesc, fuzzyDesc)) {
+            return currentBest;
         }
-        for (String liveNpc : this.source.getCurrentMapNpcNames()) {
-            if (liveNpc != null && !liveNpc.isEmpty()) {
-                result.putIfAbsent(liveNpc, null);
+        boolean exactCaseHit = rawDesc.contains(entry.cleanNpc) || cleanDesc.contains(entry.cleanNpc);
+        String safeMap = this.selectBestSafeMap(entry.npcName, entry.info, faction, safety, liveNpcs);
+        NpcCandidate candidate = new NpcCandidate(
+                entry.npcName, entry.info, safeMap, entry.fuzzyNpc.length(), exactCaseHit);
+        return (currentBest == null || candidate.isBetterThan(currentBest)) ? candidate : currentBest;
+    }
+
+    private void refreshConfiguredNpcIndex() {
+        GameMap current = this.source.getCurrentMap();
+        int mapId = current != null ? current.getId() : Integer.MIN_VALUE;
+        Map<String, NpcInfo> configured = this.source.getNpcInfos();
+        int size = configured != null ? configured.size() : 0;
+        if (mapId == this.cachedNpcMapId && size == this.cachedNpcConfigSize) {
+            return;
+        }
+        this.cachedNpcMapId = mapId;
+        this.cachedNpcConfigSize = size;
+        if (configured == null || configured.isEmpty()) {
+            this.cachedConfiguredNpcs = Collections.emptyList();
+            return;
+        }
+        List<NpcIndexEntry> built = new ArrayList<>(configured.size());
+        for (Map.Entry<String, NpcInfo> entry : configured.entrySet()) {
+            NpcIndexEntry indexed = buildNpcIndexEntry(entry.getKey(), entry.getValue());
+            if (indexed != null) {
+                built.add(indexed);
             }
         }
-        return result;
+        this.cachedConfiguredNpcs = built;
+    }
+
+    private boolean isInConfiguredIndex(final String npcName) {
+        Map<String, NpcInfo> configured = this.source.getNpcInfos();
+        return configured != null && configured.containsKey(npcName);
+    }
+
+    private static NpcIndexEntry buildNpcIndexEntry(final String npcName, final NpcInfo info) {
+        if (npcName == null || npcName.trim().isEmpty()) {
+            return null;
+        }
+        String fuzzyNpc = info != null && info.getFuzzyName() != null
+                ? info.getFuzzyName()
+                : StringUtils.fuzzyNpcName(npcName);
+        if (fuzzyNpc.length() < MIN_MATCH_LEN) {
+            return null;
+        }
+        String cleanNpc = cleanText(npcName);
+        return new NpcIndexEntry(
+                npcName,
+                info,
+                cleanNpc,
+                cleanNpc.toLowerCase(Locale.ROOT),
+                fuzzyNpc,
+                npcName.contains("StreuneR")
+        );
     }
 
     private String selectBestSafeMap(
             final String npcName,
             final NpcInfo info,
             final EntityInfo.Faction faction,
-            final SmartQuestConfig.SafetyConfig safety
+            final SmartQuestConfig.SafetyConfig safety,
+            final Set<String> liveNpcs
     ) {
         Set<Integer> mapIds = new LinkedHashSet<>();
         if (info != null && info.getMapIds() != null) {
             mapIds.addAll(info.getMapIds());
         }
         GameMap current = this.source.getCurrentMap();
-        if (current != null && this.source.getCurrentMapNpcNames().contains(npcName)) {
+        if (current != null && liveNpcs.contains(npcName)) {
             mapIds.add(current.getId());
         }
         if (mapIds.isEmpty()) {
@@ -311,7 +369,7 @@ public final class MapNpcCatalog {
         }
         int myFaction = this.factionNumber(faction);
         boolean safePve = safety == null || safety.safePveOnly;
-        boolean allowPirate = safety == null || safety.allowPirateMaps;
+        boolean allowPirate = safety != null && safety.allowPirateMaps;
         boolean allowBl = safety == null || safety.allowBlMaps;
 
         GameMap bestMap = null;
@@ -377,23 +435,22 @@ public final class MapNpcCatalog {
             final EntityInfo.Faction faction,
             final SmartQuestConfig.SafetyConfig safety
     ) {
-        Set<String> boxTypes = new LinkedHashSet<>();
-        boxTypes.addAll(this.source.getBoxTypes());
-        boxTypes.addAll(this.source.getCurrentMapBoxTypes());
-
+        this.refreshConfiguredBoxIndex();
         String bestType = null;
         int bestLen = 0;
-        for (String type : boxTypes) {
-            if (type == null || type.isEmpty() || ORE_KEY_PATTERN.matcher(type).matches()) {
-                continue;
+
+        for (BoxIndexEntry entry : this.cachedConfiguredBoxes) {
+            if (containsPhraseOrPlural(lowerDesc, entry.readable) && entry.readable.length() > bestLen) {
+                bestType = entry.boxType;
+                bestLen = entry.readable.length();
             }
-            String readable = cleanText(type.replace('_', ' ')).toLowerCase(Locale.ROOT);
-            if (readable.length() < MIN_FUZZY_SUBSTRING_LEN) {
-                continue;
-            }
-            if (containsPhraseOrPlural(lowerDesc, readable) && readable.length() > bestLen) {
-                bestType = type;
-                bestLen = readable.length();
+        }
+        for (String liveType : this.source.getCurrentMapBoxTypes()) {
+            BoxIndexEntry entry = buildBoxIndexEntry(liveType);
+            if (entry != null && containsPhraseOrPlural(lowerDesc, entry.readable)
+                    && entry.readable.length() > bestLen) {
+                bestType = entry.boxType;
+                bestLen = entry.readable.length();
             }
         }
         if (bestType == null) {
@@ -402,12 +459,47 @@ public final class MapNpcCatalog {
         return Optional.of(new BoxMatch(bestType, this.resolveDefaultSafeMap(faction, safety)));
     }
 
+    private void refreshConfiguredBoxIndex() {
+        GameMap current = this.source.getCurrentMap();
+        int mapId = current != null ? current.getId() : Integer.MIN_VALUE;
+        Collection<String> configured = this.source.getBoxTypes();
+        int size = configured != null ? configured.size() : 0;
+        if (mapId == this.cachedBoxMapId && size == this.cachedBoxConfigSize) {
+            return;
+        }
+        this.cachedBoxMapId = mapId;
+        this.cachedBoxConfigSize = size;
+        if (configured == null || configured.isEmpty()) {
+            this.cachedConfiguredBoxes = Collections.emptyList();
+            return;
+        }
+        List<BoxIndexEntry> built = new ArrayList<>(configured.size());
+        for (String type : configured) {
+            BoxIndexEntry entry = buildBoxIndexEntry(type);
+            if (entry != null) {
+                built.add(entry);
+            }
+        }
+        this.cachedConfiguredBoxes = built;
+    }
+
+    private static BoxIndexEntry buildBoxIndexEntry(final String type) {
+        if (type == null || type.isEmpty() || ORE_KEY_PATTERN.matcher(type).matches()) {
+            return null;
+        }
+        String readable = cleanText(type.replace('_', ' ')).toLowerCase(Locale.ROOT);
+        if (readable.length() < MIN_FUZZY_SUBSTRING_LEN) {
+            return null;
+        }
+        return new BoxIndexEntry(type, readable);
+    }
+
     private String resolveDefaultSafeMap(
             final EntityInfo.Faction faction,
             final SmartQuestConfig.SafetyConfig safety
     ) {
         boolean safePve = safety == null || safety.safePveOnly;
-        boolean allowPirate = safety == null || safety.allowPirateMaps;
+        boolean allowPirate = safety != null && safety.allowPirateMaps;
         boolean allowBl = safety == null || safety.allowBlMaps;
 
         GameMap working = this.source.getWorkingMap();
@@ -635,6 +727,41 @@ public final class MapNpcCatalog {
         public GameMap getWorkingMap() {
             Integer id = this.workingMapSetting.getValue();
             return id != null ? this.starSystem.findMap(id).orElse(null) : null;
+        }
+    }
+
+    private static final class NpcIndexEntry {
+        final String npcName;
+        final NpcInfo info;
+        final String cleanNpc;
+        final String lowerNpc;
+        final String fuzzyNpc;
+        final boolean caseSensitive;
+
+        NpcIndexEntry(
+                final String npcName,
+                final NpcInfo info,
+                final String cleanNpc,
+                final String lowerNpc,
+                final String fuzzyNpc,
+                final boolean caseSensitive
+        ) {
+            this.npcName = npcName;
+            this.info = info;
+            this.cleanNpc = cleanNpc;
+            this.lowerNpc = lowerNpc;
+            this.fuzzyNpc = fuzzyNpc;
+            this.caseSensitive = caseSensitive;
+        }
+    }
+
+    private static final class BoxIndexEntry {
+        final String boxType;
+        final String readable;
+
+        BoxIndexEntry(final String boxType, final String readable) {
+            this.boxType = boxType;
+            this.readable = readable;
         }
     }
 

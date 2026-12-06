@@ -20,8 +20,10 @@ import eu.darkbot.api.managers.QuestAPI.Requirement.RequirementType;
  */
 public final class QuestTreeParser {
 
+    private static final double MIN_UNAMBIGUOUS_COORD = 250.0;
+
     private static final Pattern COORDS_PATTERN = Pattern.compile(
-            "(?i)(?:x\\s*[:=]?\\s*(\\d{1,5})\\s*[,;/\\s]+y\\s*[:=]?\\s*(\\d{1,5})|\\b(\\d{1,3})\\s*[/;:]\\s*(\\d{1,3})\\b)"
+            "(?i)(?:x\\s*[:=]?\\s*(\\d{1,5})\\s*[,;/\\s]+y\\s*[:=]?\\s*(\\d{1,5})|\\b(\\d{1,5})\\s*[/;:]\\s*(\\d{1,5})\\b)"
     );
 
     private static final Set<RequirementType> PVP_TYPES = EnumSet.of(
@@ -54,13 +56,15 @@ public final class QuestTreeParser {
     public QuestPlan parse(
             final QuestAPI.Quest quest,
             final EntityInfo.Faction heroFaction,
+            final String currentMapShortName,
             final SmartQuestConfig config
     ) {
         if (quest == null || quest.isCompleted()) {
             return new QuestPlan(-1, "", List.of(), true, "Quest completed");
         }
         SmartQuestConfig cfg = this.sanitizeConfig(config);
-        ParseContext ctx = this.buildRootContext(quest, heroFaction, cfg);
+        String normalizedCurrentMap = this.catalog.normalizeMapShortName(currentMapShortName);
+        ParseContext ctx = this.buildRootContext(quest, heroFaction, normalizedCurrentMap, cfg);
         List<QuestStep> steps = new ArrayList<>();
 
         List<? extends QuestAPI.Requirement> roots = quest.getRequirements();
@@ -89,6 +93,7 @@ public final class QuestTreeParser {
     private ParseContext buildRootContext(
             final QuestAPI.Quest quest,
             final EntityInfo.Faction faction,
+            final String currentMapShortName,
             final SmartQuestConfig cfg
     ) {
         String rootMap = this.catalog.extractMapFromText(quest.getDescription()).orElse(null);
@@ -107,23 +112,20 @@ public final class QuestTreeParser {
                 }
             }
         }
-        return new ParseContext(faction, cfg, rootMap, avoidDeath);
+        return new ParseContext(faction, currentMapShortName, cfg, rootMap, avoidDeath);
     }
 
     private QuestPlan finalizePlan(final QuestAPI.Quest quest, final List<QuestStep> steps) {
-        String firstUnsafeReason = null;
-        boolean hasSafeStep = false;
-        for (QuestStep step : steps) {
-            if (step.isSafeAndActionable()) {
-                hasSafeStep = true;
-            } else if (firstUnsafeReason == null && step.getUnsafeReason() != null) {
-                firstUnsafeReason = step.getUnsafeReason();
-            }
+        if (steps.isEmpty()) {
+            return new QuestPlan(quest.getId(), quest.getTitle(), steps, false, "No supported active objectives");
         }
-        if (hasSafeStep) {
+        QuestStep first = steps.get(0);
+        if (first.isSafeAndActionable()) {
             return new QuestPlan(quest.getId(), quest.getTitle(), steps, true, null);
         }
-        String reason = firstUnsafeReason != null ? firstUnsafeReason : "No supported active objectives";
+        String reason = first.getUnsafeReason() != null
+                ? first.getUnsafeReason()
+                : "Leading objective is not actionable";
         return new QuestPlan(quest.getId(), quest.getTitle(), steps, false, reason);
     }
 
@@ -185,12 +187,16 @@ public final class QuestTreeParser {
         }
         if (type == RequirementType.KILL_NPC || type == RequirementType.KILL_NPCS
                 || type == RequirementType.DAMAGE_NPCS || type == RequirementType.DAMAGE) {
-            this.addNpcStep(req, type, desc, effectiveMap, avoidDeath, ctx, out);
+            Optional<MapNpcCatalog.NpcMatch> npcOpt = this.catalog.matchNpc(
+                    desc, ctx.faction, ctx.cfg.safety, ctx.cfg.custom.customNpcMaps);
+            this.addMatchedNpcStep(req, type, desc, effectiveMap, avoidDeath, ctx, npcOpt, out);
             return;
         }
         if (type == RequirementType.COLLECT || type == RequirementType.COLLECT_BONUS_BOX_TYPE
                 || type == RequirementType.SALVAGE) {
-            this.addCollectStep(req, desc, effectiveMap, avoidDeath, ctx, out);
+            Optional<MapNpcCatalog.BoxMatch> boxOpt = this.catalog.matchBoxOrOre(
+                    desc, ctx.faction, ctx.cfg.safety, ctx.cfg.custom.customBoxMaps);
+            this.addMatchedBoxStep(req, desc, effectiveMap, avoidDeath, ctx, boxOpt, out);
             return;
         }
         if (type == RequirementType.VISIT_MAP || type == RequirementType.MAP || type == RequirementType.MAP_DIVERSE) {
@@ -204,18 +210,17 @@ public final class QuestTreeParser {
         this.addMiscOrFallbackStep(req, type, desc, effectiveMap, avoidDeath, ctx, out);
     }
 
-    private void addNpcStep(
+    private void addMatchedNpcStep(
             final QuestAPI.Requirement req,
             final RequirementType type,
             final String desc,
             final String effectiveMap,
             final boolean avoidDeath,
             final ParseContext ctx,
+            final Optional<MapNpcCatalog.NpcMatch> npcOpt,
             final List<QuestStep> out
     ) {
         int order = out.size() + 1;
-        Optional<MapNpcCatalog.NpcMatch> npcOpt = this.catalog.matchNpc(
-                desc, ctx.faction, ctx.cfg.safety, ctx.cfg.custom.customNpcMaps);
         if (npcOpt.isEmpty()) {
             out.add(this.unsafeStep(order, desc, "Unrecognized NPC: " + desc, avoidDeath));
             return;
@@ -242,23 +247,26 @@ public final class QuestTreeParser {
                 0, 0, req.getProgress(), req.getGoal(), avoidDeath, desc, null));
     }
 
-    private void addCollectStep(
+    private void addMatchedBoxStep(
             final QuestAPI.Requirement req,
             final String desc,
             final String effectiveMap,
             final boolean avoidDeath,
             final ParseContext ctx,
+            final Optional<MapNpcCatalog.BoxMatch> boxOpt,
             final List<QuestStep> out
     ) {
         int order = out.size() + 1;
-        Optional<MapNpcCatalog.BoxMatch> boxOpt = this.catalog.matchBoxOrOre(
-                desc, ctx.faction, ctx.cfg.safety, ctx.cfg.custom.customBoxMaps);
         if (boxOpt.isEmpty()) {
             out.add(this.unsafeStep(order, desc, "Unrecognized collection target: " + desc, avoidDeath));
             return;
         }
         MapNpcCatalog.BoxMatch box = boxOpt.get();
         String mapToUse = effectiveMap != null ? effectiveMap : box.recommendedMap;
+        if (mapToUse == null) {
+            out.add(this.unsafeStep(order, desc, "No safe map known for box: " + box.boxType, avoidDeath));
+            return;
+        }
         Optional<String> mapUnsafe = this.checkMap(mapToUse, ctx);
         if (mapUnsafe.isPresent()) {
             out.add(this.unsafeStep(order, desc, mapUnsafe.get(), avoidDeath));
@@ -299,9 +307,13 @@ public final class QuestTreeParser {
             final List<QuestStep> out
     ) {
         int order = out.size() + 1;
-        Optional<double[]> xy = this.extractCoordinates(desc);
-        if (xy.isEmpty()) {
+        CoordParseResult parsed = this.parseCoordinates(desc);
+        if (parsed.status == CoordStatus.NOT_FOUND) {
             out.add(this.unsafeStep(order, desc, "Coordinates not found: " + desc, avoidDeath));
+            return;
+        }
+        if (parsed.status == CoordStatus.AMBIGUOUS) {
+            out.add(this.unsafeStep(order, desc, "Ambiguous coordinates: " + desc, avoidDeath));
             return;
         }
         Optional<String> mapUnsafe = this.checkMap(effectiveMap, ctx);
@@ -309,9 +321,8 @@ public final class QuestTreeParser {
             out.add(this.unsafeStep(order, desc, mapUnsafe.get(), avoidDeath));
             return;
         }
-        double[] coords = xy.get();
         out.add(new QuestStep(order, QuestActionType.MOVE_COORDINATES, "Coordinates", effectiveMap,
-                coords[0], coords[1], req.getProgress(), req.getGoal(), avoidDeath, desc, null));
+                parsed.x, parsed.y, req.getProgress(), req.getGoal(), avoidDeath, desc, null));
     }
 
     private void addMiscOrFallbackStep(
@@ -337,12 +348,16 @@ public final class QuestTreeParser {
             this.addCheckedSimpleStep(order, QuestActionType.WAIT_TIMER, "Timer", effectiveMap, req, desc, avoidDeath, ctx, out);
             return;
         }
-        if (this.catalog.matchNpc(desc, ctx.faction, ctx.cfg.safety, ctx.cfg.custom.customNpcMaps).isPresent()) {
-            this.addNpcStep(req, RequirementType.KILL_NPC, desc, effectiveMap, avoidDeath, ctx, out);
+        Optional<MapNpcCatalog.NpcMatch> npcOpt = this.catalog.matchNpc(
+                desc, ctx.faction, ctx.cfg.safety, ctx.cfg.custom.customNpcMaps);
+        if (npcOpt.isPresent()) {
+            this.addMatchedNpcStep(req, RequirementType.KILL_NPC, desc, effectiveMap, avoidDeath, ctx, npcOpt, out);
             return;
         }
-        if (this.catalog.matchBoxOrOre(desc, ctx.faction, ctx.cfg.safety, ctx.cfg.custom.customBoxMaps).isPresent()) {
-            this.addCollectStep(req, desc, effectiveMap, avoidDeath, ctx, out);
+        Optional<MapNpcCatalog.BoxMatch> boxOpt = this.catalog.matchBoxOrOre(
+                desc, ctx.faction, ctx.cfg.safety, ctx.cfg.custom.customBoxMaps);
+        if (boxOpt.isPresent()) {
+            this.addMatchedBoxStep(req, desc, effectiveMap, avoidDeath, ctx, boxOpt, out);
             return;
         }
         out.add(this.unsafeStep(order, desc, "Unsupported objective (" + type + ")", avoidDeath));
@@ -369,8 +384,16 @@ public final class QuestTreeParser {
     }
 
     private Optional<String> checkMap(final String mapShortName, final ParseContext ctx) {
+        String toCheck = (mapShortName != null && !mapShortName.isEmpty())
+                ? mapShortName
+                : ctx.currentMapShortName;
+        if (toCheck == null || toCheck.isEmpty()) {
+            return ctx.cfg.safety.safePveOnly
+                    ? Optional.of("No map context in safe PvE mode")
+                    : Optional.empty();
+        }
         return this.catalog.checkMapSafety(
-                mapShortName,
+                toCheck,
                 ctx.faction,
                 ctx.cfg.safety.safePveOnly,
                 ctx.cfg.safety.allowPirateMaps,
@@ -384,37 +407,77 @@ public final class QuestTreeParser {
     }
 
     public Optional<double[]> extractCoordinates(final String text) {
-        if (text == null || text.isEmpty()) {
+        CoordParseResult parsed = this.parseCoordinates(text);
+        if (parsed.status != CoordStatus.VALID) {
             return Optional.empty();
+        }
+        return Optional.of(new double[]{parsed.x, parsed.y});
+    }
+
+    private CoordParseResult parseCoordinates(final String text) {
+        if (text == null || text.isEmpty()) {
+            return CoordParseResult.notFound();
         }
         Matcher m = COORDS_PATTERN.matcher(text);
         if (!m.find()) {
-            return Optional.empty();
+            return CoordParseResult.notFound();
         }
         String sx = m.group(1) != null ? m.group(1) : m.group(3);
         String sy = m.group(2) != null ? m.group(2) : m.group(4);
         double x = Double.parseDouble(sx);
         double y = Double.parseDouble(sy);
-        if (x <= 250 && y <= 250) {
-            x *= 100.0;
-            y *= 100.0;
+        if (x <= MIN_UNAMBIGUOUS_COORD && y <= MIN_UNAMBIGUOUS_COORD) {
+            return CoordParseResult.ambiguous();
         }
-        return Optional.of(new double[]{x, y});
+        return CoordParseResult.valid(x, y);
+    }
+
+    private enum CoordStatus {
+        VALID,
+        AMBIGUOUS,
+        NOT_FOUND
+    }
+
+    private static final class CoordParseResult {
+        final CoordStatus status;
+        final double x;
+        final double y;
+
+        private CoordParseResult(final CoordStatus status, final double x, final double y) {
+            this.status = status;
+            this.x = x;
+            this.y = y;
+        }
+
+        static CoordParseResult valid(final double x, final double y) {
+            return new CoordParseResult(CoordStatus.VALID, x, y);
+        }
+
+        static CoordParseResult ambiguous() {
+            return new CoordParseResult(CoordStatus.AMBIGUOUS, 0, 0);
+        }
+
+        static CoordParseResult notFound() {
+            return new CoordParseResult(CoordStatus.NOT_FOUND, 0, 0);
+        }
     }
 
     private static final class ParseContext {
         final EntityInfo.Faction faction;
+        final String currentMapShortName;
         final SmartQuestConfig cfg;
         final String rootMap;
         final boolean avoidDeath;
 
         ParseContext(
                 final EntityInfo.Faction faction,
+                final String currentMapShortName,
                 final SmartQuestConfig cfg,
                 final String rootMap,
                 final boolean avoidDeath
         ) {
             this.faction = faction;
+            this.currentMapShortName = currentMapShortName;
             this.cfg = cfg;
             this.rootMap = rootMap;
             this.avoidDeath = avoidDeath;

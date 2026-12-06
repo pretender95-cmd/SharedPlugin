@@ -46,16 +46,16 @@ public final class QuestPlan {
         return this.skipReason;
     }
 
+    /**
+     * Returns the first active step in sequential quest order only if the plan is safe
+     * and that leading step is actionable. Never skips past an unsafe/unrecognized step.
+     */
     public Optional<QuestStep> getCurrentStep() {
-        if (!this.safe) {
+        if (!this.safe || this.steps.isEmpty()) {
             return Optional.empty();
         }
-        for (QuestStep step : this.steps) {
-            if (step.isSafeAndActionable()) {
-                return Optional.of(step);
-            }
-        }
-        return Optional.empty();
+        QuestStep first = this.steps.get(0);
+        return first.isSafeAndActionable() ? Optional.of(first) : Optional.empty();
     }
 
     public boolean hasActionableStep() {

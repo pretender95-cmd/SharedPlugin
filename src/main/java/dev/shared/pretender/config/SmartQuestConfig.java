@@ -23,7 +23,7 @@ public class SmartQuestConfig {
         public boolean safePveOnly = true;
 
         @Option("pretender.smart_quest.safety.allow_pirate_maps")
-        public boolean allowPirateMaps = true;
+        public boolean allowPirateMaps = false;
 
         @Option("pretender.smart_quest.safety.allow_bl_maps")
         public boolean allowBlMaps = true;
